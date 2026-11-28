@@ -14,45 +14,24 @@ Kafka est lancé avec Docker ; les dépendances Python sont installées avec uv.
 
 ## Installation et lancement
 
-Depuis la racine du dépôt :
+Depuis la racine du dépôt, préparer l’environnement et lancer tous les traitements :
 
 ```bash
-uv sync --locked
-docker compose up -d --wait kafka postgres
-docker compose run --rm kafka-init
-uv run --locked retail-ops init
+bash scripts/start.sh
 ```
 
-Lancer chaque traitement dans un terminal distinct :
-
-| Traitement | Commande |
-|---|---|
-| Publication Kafka | `uv run --locked retail-outbox` |
-| Validation Spark | `uv run --locked retail-stream` |
-| Analyse Spark | `uv run --locked retail-business` |
-| Expéditions, expirations et réceptions | `uv run --locked retail-ops worker` |
-
-Puis générer des commandes :
+Ouvrir http://127.0.0.1:8501. Dans un autre terminal, générer des commandes :
 
 ```bash
-uv run --locked retail-ops simulate --count 20 --rate 2
+bash scripts/run.sh simulate --count 20 --rate 2
 ```
 
-Pour ouvrir le dashboard dans un autre terminal :
+Les logs sont dans `.state/logs/`. `Ctrl+C` arrête les traitements ; `docker compose stop` arrête ensuite Kafka et PostgreSQL sans supprimer leurs données. Ne pas lancer les mêmes traitements séparément pendant le lancement global.
 
-```bash
-uv run --locked streamlit run src/retail_stream/dashboard.py --server.address 127.0.0.1
-```
+Pour préparer seulement l’environnement : `bash scripts/setup.sh`.
+Pour lancer un composant seul : `bash scripts/run.sh validation` (ou `analytics`, `outbox`, `worker`, `dashboard`).
 
-Ouvrir http://127.0.0.1:8501 et sélectionner **Activité métier** : commandes, stocks et réapprovisionnements, actualisés toutes les dix secondes.
-
-Consulter les résultats dans PostgreSQL :
-
-```bash
-docker compose exec postgres psql -U retail -d retail -c "SELECT * FROM business_metrics ORDER BY window_start DESC LIMIT 20;"
-```
-
-Pour arrêter : `Ctrl+C` dans les terminaux des traitements, puis `docker compose stop`.
+Le lancement global espace les démarrages de trois secondes, sans garantir que Spark soit déjà prêt. Kafka conserve les événements en attendant. Délai configurable : `START_DELAY_SECONDS=5 bash scripts/start.sh`.
 
 ## Tests
 
@@ -65,7 +44,7 @@ uv run --locked pytest -m integration
 
 Les événements décrivent les commandes, réservations, refus, expéditions et mouvements de stock. Le catalogue initial contient 16 produits fictifs ; Best Buy sera intégré ultérieurement.
 
-Le [guide catalogue et stocks](docs/catalogue-et-stocks.md) décrit le contrat produit, les garanties de reprise, les essais manuels et le parcours historique.
+Le [guide catalogue et stocks](docs/catalogue-et-stocks.md) décrit le contrat produit, les garanties de reprise, les essais manuels et la transition depuis le parcours historique.
 
 
 ## Configuration et stockage
@@ -76,15 +55,13 @@ Le [guide catalogue et stocks](docs/catalogue-et-stocks.md) décrit le contrat p
 | `KAFKA_ORDERS_TOPIC` | `retail.orders.raw` |
 | `KAFKA_VALID_TOPIC` | `retail.orders.valid` |
 | `KAFKA_INVALID_TOPIC` | `retail.orders.invalid` |
-| `SPARK_BUSINESS_VALIDATION_CHECKPOINT` | `.state/checkpoints/orders-validation-v3` |
-| `KAFKA_UNIQUE_TOPIC` | `retail.orders.unique` |
-| `SPARK_DEDUP_CHECKPOINT` | `.state/checkpoints/orders-dedup-v1` |
-| `SPARK_DEDUP_WATERMARK` | `2 minutes` |
+| `SPARK_BUSINESS_VALIDATION_CHECKPOINT` | `.state/checkpoints/events-validation-v1` |
 | `DATABASE_URL` | `postgresql://retail:retail_local@127.0.0.1:5433/retail` |
-| `SPARK_ANALYTICS_PATH` | `.state/analytics` |
-| `SPARK_AGG_WATERMARK` | `2 minutes` |
 | `KAFKA_INVENTORY_TOPIC` | `retail.inventory.events` |
+| `KAFKA_INVENTORY_VALID_TOPIC` | `retail.inventory.valid` |
 | `KAFKA_INVENTORY_INVALID_TOPIC` | `retail.inventory.invalid` |
-| `SPARK_BUSINESS_CHECKPOINT` | `.state/checkpoints/business-v1` |
+| `SPARK_BUSINESS_CHECKPOINT` | `.state/checkpoints/business-v2` |
 
 Conserver les volumes PostgreSQL/Kafka et les checkpoints pour la reprise. L'outbox et le journal analytique n'ont pas encore de purge automatique.
+
+Après mise à jour, relancer `kafka-init`. Les nouveaux checkpoints permettent le rejeu sans double comptage avec la base conservée. Si leurs chemins sont personnalisés, utiliser de nouveaux dossiers (voir le guide).

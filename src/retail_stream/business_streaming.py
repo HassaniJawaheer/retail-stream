@@ -6,84 +6,28 @@ from threading import Event
 from psycopg.types.json import Jsonb
 from pyspark.sql import functions as F
 
-from retail_stream.catalog import connect, list_products, migrate
+from retail_stream.catalog import connect, migrate
 from retail_stream.config import (
     BOOTSTRAP_SERVERS,
     BUSINESS_CHECKPOINT,
     DATABASE_URL,
-    INVENTORY_INVALID_TOPIC,
-    INVENTORY_TOPIC,
+    INVENTORY_VALID_TOPIC,
     VALID_TOPIC,
-    WAREHOUSE_ID,
 )
 from retail_stream.inventory import ORDER_STATES
 from retail_stream.streaming import create_spark, read_orders
-from retail_stream.validation import route_orders, validate_orders
-
-
-def validate_inventory(frame, skus):
-    p = F.col("payload")
-    change = F.col("event_type") == "inventory_changed"
-    uuid_pattern = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-    rules = {
-        "INVALID_JSON": F.col("_corrupt_record").isNull() & F.col("raw_value").isNotNull(),
-        "INVALID_EVENT_ID": F.col("event_id").rlike(uuid_pattern),
-        "INVALID_TIME": F.col("event_time").isNotNull(),
-        "INVALID_PRODUCER": F.length(F.trim(F.col("producer"))) > 0,
-        "UNSUPPORTED_VERSION": F.col("version") == 1,
-        "UNSUPPORTED_EVENT_TYPE": F.col("event_type").isin(
-            "inventory_changed", "replenishment_requested", "replenishment_received"
-        ),
-        "UNKNOWN_PRODUCT": p.sku.isin(*skus),
-        "UNKNOWN_WAREHOUSE": p.warehouse_id == WAREHOUSE_ID,
-        "KEY_MISMATCH": F.col("kafka_key") == F.concat_ws(":", p.warehouse_id, p.sku),
-        "INVALID_STOCK": ~change
-        | (
-            (p.physical >= 0)
-            & (p.reserved >= 0)
-            & (p.reserved <= p.physical)
-            & (p.available == p.physical - p.reserved)
-            & (p.stock_version > 0)
-            & (F.col("entity_version") == p.stock_version)
-            & p.physical_delta.isNotNull()
-            & p.reserved_delta.isNotNull()
-            & (F.length(p.operation_id) > 0)
-            & p.reason.isin("initial", "reservation", "ship", "cancel", "expire", "receipt")
-            & F.when(
-                p.reason.isin("initial", "receipt"),
-                (p.physical_delta >= 0) & (p.reserved_delta == 0),
-            )
-            .when(p.reason == "reservation", (p.physical_delta == 0) & (p.reserved_delta > 0))
-            .when(
-                p.reason == "ship", (p.physical_delta < 0) & (p.physical_delta == p.reserved_delta)
-            )
-            .otherwise((p.physical_delta == 0) & (p.reserved_delta < 0))
-        ),
-        "INVALID_REPLENISHMENT": change
-        | (
-            (p.quantity > 0)
-            & p.replenishment_id.rlike(uuid_pattern)
-            & (
-                F.col("entity_version")
-                == F.when(F.col("event_type") == "replenishment_requested", 1).otherwise(2)
-            )
-        ),
-    }
-    return frame.withColumn(
-        "errors",
-        F.filter(
-            F.array(
-                *[
-                    F.when(~F.coalesce(condition, F.lit(False)), F.lit(code))
-                    for code, condition in rules.items()
-                ]
-            ),
-            lambda value: value.isNotNull(),
-        ),
-    )
 
 
 def write_business_batch(batch, batch_id, dsn=DATABASE_URL):
+    """Appliquer chaque event_id une fois, avec projections et métriques dans la même transaction.
+
+    order_projection.entity_version et inventory_projection.stock_version n'avancent
+    que vers une révision supérieure. Ce contrôle n'assure pas la réception de toutes
+    les versions intermédiaires. Un ancien événement inédit contribue aux métriques
+    selon event_time sans faire régresser l'état courant. Un même event_id contradictoire
+    est refusé ; les conflits de version entre identifiants différents ne sont pas détectés.
+    batch_id est un numéro de lot Spark, pas la clé de déduplication persistante.
+    """
     with connect(dsn) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(current_schema()),7086)")
         inserted = []
@@ -207,32 +151,25 @@ def start_business(
     dsn=DATABASE_URL,
     checkpoint=BUSINESS_CHECKPOINT,
     orders_topic=VALID_TOPIC,
-    inventory_topic=INVENTORY_TOPIC,
-    invalid_topic=INVENTORY_INVALID_TOPIC,
+    inventory_topic=INVENTORY_VALID_TOPIC,
     available_now=False,
 ):
-    if len({orders_topic, inventory_topic, invalid_topic}) != 3:
-        raise ValueError("Les topics doivent être distincts")
+    if orders_topic == inventory_topic:
+        raise ValueError("Les topics source doivent être distincts")
     migrate(dsn)
     source = read_orders(spark, bootstrap_servers, f"{orders_topic},{inventory_topic}")
 
     def process(batch, batch_id):
-        skus = [p["sku"] for p in list_products(dsn)]
-        inventory = validate_inventory(batch.filter(F.col("topic") == inventory_topic), skus)
-        orders = validate_orders(
-            batch.filter((F.col("topic") == orders_topic) & (F.col("version") == 3)), skus
+        # Les commandes historiques déjà présentes dans orders.valid sont ignorées.
+        accepted = batch.filter(
+            (F.col("topic") == inventory_topic)
+            | ((F.col("topic") == orders_topic) & (F.col("version") == 3))
         )
-        checked = inventory.unionByName(orders)
-        checked.persist()
+        accepted.persist()
         try:
-            bad = checked.filter(F.size("errors") > 0)
-            if not bad.isEmpty():
-                route_orders(bad, invalid_topic, invalid_topic).write.format("kafka").option(
-                    "kafka.bootstrap.servers", bootstrap_servers
-                ).save()
-            write_business_batch(checked.filter(F.size("errors") == 0), batch_id, dsn)
+            write_business_batch(accepted, batch_id, dsn)
         finally:
-            checked.unpersist()
+            accepted.unpersist()
 
     writer = source.writeStream.foreachBatch(process).option("checkpointLocation", checkpoint)
     if available_now:

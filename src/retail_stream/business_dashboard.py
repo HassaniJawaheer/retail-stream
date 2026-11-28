@@ -15,7 +15,9 @@ def load_business(dsn=DATABASE_URL):
             i.version AS operational_version,
             CASE WHEN s.stock_version IS NULL OR s.stock_version<>i.version
                 OR s.physical<>i.physical OR s.reserved<>i.reserved THEN true ELSE false END AS lag,
-            i.reorder_point
+            i.reorder_point,i.safety_stock,
+            i.physical-i.reserved AS operational_unreserved,
+            GREATEST(i.physical-i.reserved-i.safety_stock,0) AS operational_reservable
             FROM products p JOIN inventory i USING(sku)
             LEFT JOIN inventory_projection s ON s.sku=i.sku AND s.warehouse_id=i.warehouse_id
             ORDER BY p.sku""").fetchall()
@@ -63,11 +65,36 @@ def render_business():
                 f"{int(frame['lag'].sum())} produits. Vérifier le relais et Spark."
             )
         st.subheader("Stocks observés par le pipeline")
-        st.dataframe(frame, hide_index=True, width="stretch")
-        available = frame["available"].notna()
+        st.dataframe(
+            frame.rename(
+                columns={
+                    "physical": "Physique observé",
+                    "reserved": "Réservé observé",
+                    "available": "Non réservé observé",
+                    "safety_stock": "Stock de sécurité actuel",
+                    "operational_unreserved": "Non réservé opérationnel",
+                    "operational_reservable": "Réservable opérationnel",
+                    "status": "Statut commercial",
+                }
+            ),
+            hide_index=True,
+            width="stretch",
+        )
         st.caption(
-            f"{int((available & (frame['available'] == 0)).sum())} produits indisponibles · "
-            f"{int((available & (frame['available'] <= frame['reorder_point'])).sum())} sous seuil"
+            "Les quantités observées proviennent de Kafka/Spark. Le réservable opérationnel "
+            "vient du stock PostgreSQL actuel : max(physique − réservé − stock de sécurité, 0). "
+            "Un produit inactif ou arrêté reste hors vente, même avec une quantité positive."
+        )
+        available = frame["available"].notna()
+        empty = int((available & (frame["available"] == 0)).sum())
+        low = int((available & (frame["available"] <= frame["reorder_point"])).sum())
+        blocked = int(
+            ((frame["status"] == "active") & (frame["operational_reservable"] == 0)).sum()
+        )
+        withdrawn = int((frame["status"] != "active").sum())
+        st.caption(
+            f"{empty} produits sans stock non réservé observé · {low} sous seuil observé · "
+            f"{blocked} produits actifs sans quantité réservable · {withdrawn} produits hors vente"
         )
     else:
         st.info("Aucun produit initialisé.")

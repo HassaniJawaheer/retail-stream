@@ -22,10 +22,13 @@ from retail_stream.config import (
     BUSINESS_VALIDATION_CHECKPOINT,
     DATABASE_URL,
     INVALID_TOPIC,
+    INVENTORY_INVALID_TOPIC,
+    INVENTORY_TOPIC,
+    INVENTORY_VALID_TOPIC,
     ORDERS_TOPIC,
     VALID_TOPIC,
 )
-from retail_stream.validation import route_orders, validate_orders
+from retail_stream.validation import route_events, validate_inventory, validate_orders
 
 ITEM_SCHEMA = StructType(
     [
@@ -79,6 +82,7 @@ def create_spark() -> SparkSession:
     spark = (
         SparkSession.builder.master("local[2]")
         .appName("RetailStream")
+        # __version__ vient de PySpark : il aligne le connecteur, sans lien avec les événements.
         .config("spark.jars.packages", f"org.apache.spark:spark-sql-kafka-0-10_2.13:{__version__}")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", "3")
@@ -121,20 +125,33 @@ def start_validation(
     checkpoint,
     available_now=False,
     database_url=DATABASE_URL,
+    inventory_topic=INVENTORY_TOPIC,
+    inventory_valid_topic=INVENTORY_VALID_TOPIC,
+    inventory_invalid_topic=INVENTORY_INVALID_TOPIC,
 ):
-    if len({topic, valid_topic, invalid_topic}) != 3:
-        raise ValueError("Les topics source, valide et invalide doivent être distincts")
+    destinations = {
+        topic,
+        valid_topic,
+        invalid_topic,
+        inventory_topic,
+        inventory_valid_topic,
+        inventory_invalid_topic,
+    }
+    if len(destinations) != 6:
+        raise ValueError("Les six topics de validation doivent être distincts")
     from retail_stream.catalog import list_products
 
     def process(batch, batch_id):
-        known = None
-        if not batch.filter(col("version") == 3).isEmpty():
-            known = [row["sku"] for row in list_products(database_url)]
-        routed = route_orders(validate_orders(batch, known), valid_topic, invalid_topic)
+        known = [row["sku"] for row in list_products(database_url)]
+        orders = validate_orders(batch.filter(col("topic") == topic), known)
+        inventory = validate_inventory(batch.filter(col("topic") == inventory_topic), known)
+        routed = route_events(orders, valid_topic, invalid_topic).unionByName(
+            route_events(inventory, inventory_valid_topic, inventory_invalid_topic)
+        )
         routed.write.format("kafka").option("kafka.bootstrap.servers", bootstrap_servers).save()
 
     writer = (
-        read_orders(spark, bootstrap_servers, topic)
+        read_orders(spark, bootstrap_servers, f"{topic},{inventory_topic}")
         .writeStream.foreachBatch(process)
         .option("checkpointLocation", checkpoint)
         .queryName("orders-validation")
@@ -148,7 +165,9 @@ def start_validation(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Valider les commandes et les router dans Kafka.")
+    parser = argparse.ArgumentParser(
+        description="Valider les commandes et les événements d’inventaire."
+    )
     parser.add_argument(
         "--available-now",
         action="store_true",
@@ -169,10 +188,13 @@ def main():
             ORDERS_TOPIC,
             VALID_TOPIC,
             INVALID_TOPIC,
-            BUSINESS_VALIDATION_CHECKPOINT,
-            args.available_now,
+            checkpoint=BUSINESS_VALIDATION_CHECKPOINT,
+            available_now=args.available_now,
+            inventory_topic=INVENTORY_TOPIC,
+            inventory_valid_topic=INVENTORY_VALID_TOPIC,
+            inventory_invalid_topic=INVENTORY_INVALID_TOPIC,
         )
-        print(f"Validation active : {ORDERS_TOPIC} → {VALID_TOPIC} / {INVALID_TOPIC}", flush=True)
+        print("Validation active : commandes et inventaire → topics valid / invalid", flush=True)
         while not stopping.is_set():
             finished = query.awaitTermination(1)
             progress = query.lastProgress

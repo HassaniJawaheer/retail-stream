@@ -26,6 +26,7 @@ def analytics_lock(path):
 
 
 def read_log(path):
+    """Lire le format interne Spark v1 ; refuser une version inconnue avant tout nettoyage."""
     lines = path.read_text().splitlines()
     if not lines or lines[0] != "v1":
         raise ValueError(f"Format de journal non reconnu : {path}")

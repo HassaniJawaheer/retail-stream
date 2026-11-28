@@ -54,6 +54,11 @@ def connect(dsn=DATABASE_URL):
 
 
 def migrate(dsn=DATABASE_URL):
+    """Appliquer les migrations nommées et conserver leur empreinte dans retail_migrations.
+
+    Une migration appliquée est immuable ; une évolution SQL utilise un nouveau fichier.
+    Ces versions de structure sont indépendantes des contrats d'événements.
+    """
     with connect(dsn) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(current_schema()), 7081)")
         conn.execute(
@@ -77,6 +82,11 @@ def migrate(dsn=DATABASE_URL):
 
 
 def save_product(product, dsn=DATABASE_URL):
+    """Créer une fiche en version 1 ou incrémenter products.version à chaque mise à jour.
+
+    Même une réécriture identique incrémente la version. Les anciennes fiches complètes
+    ne sont pas historisées ; les commandes figent leur prix et product_version.
+    """
     from retail_stream.inventory import initialize_stock
 
     values = asdict(product)

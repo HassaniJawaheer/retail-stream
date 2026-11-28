@@ -1,5 +1,6 @@
 [project]
 name = "retail-stream"
+# Version du paquet ; indépendante des contrats JSON et des révisions métier.
 version = "0.1.0"
 description = "Pipeline de streaming retail avec Kafka et Spark"
 readme = "README.md"
@@ -16,11 +17,7 @@ dependencies = [
 retail-ops = "retail_stream.operations:main"
 retail-outbox = "retail_stream.outbox:main"
 retail-business = "retail_stream.business_streaming:main"
-retail-produce = "retail_stream.producer:main"
 retail-stream = "retail_stream.streaming:main"
-retail-deduplicate = "retail_stream.deduplication:main"
-retail-clean-parquet = "retail_stream.cleanup:main"
-retail-aggregate = "retail_stream.aggregation:main"
 
 [build-system]
 requires = ["hatchling==1.27.0"]
@@ -35,8 +32,12 @@ addopts = "-m 'not integration'"
 markers = ["integration: nécessite PostgreSQL et/ou Kafka et Java selon le test"]
 
 [tool.ruff]
+extend-exclude = ["legacy"]
 target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
+
+[tool.hatch.build]
+exclude = ["legacy/"]

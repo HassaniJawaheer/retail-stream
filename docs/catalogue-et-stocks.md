@@ -27,8 +27,10 @@ Un seul entrepôt : `WH-CORBEIL-01`, Corbeil-Essonnes. La clé du stock conserve
 
 - Stock physique : unités présentes.
 - Stock réservé : unités affectées aux commandes acceptées.
-- Stock disponible : physique moins réservé.
-- Quantité commercialement réservable : disponible moins stock de sécurité, nul par défaut.
+- Stock non réservé : physique moins réservé.
+- Quantité réservable : maximum entre zéro et le stock non réservé moins le stock de sécurité. Le tampon vaut zéro par défaut. Un produit inactif ou arrêté ne peut pas être vendu, même si cette quantité est positive.
+
+Le dashboard distingue le stock non réservé observé par Spark du stock non réservé et de la quantité réservable opérationnels, lus directement dans PostgreSQL. La commande `retail-ops stock` affiche `unreserved` et `reservable`. Le champ événementiel `available` conserve son sens historique : physique moins réservé.
 
 Une commande réserve toutes ses lignes dans une transaction, ou elle est refusée sans réserver de ligne. Une quantité insuffisante produit `INSUFFICIENT_STOCK` ; un produit retiré de la vente produit `PRODUCT_NOT_SELLABLE`. Une référence inexistante est une demande mal formée : le service la refuse avant création de commande.
 
@@ -71,8 +73,8 @@ Les tables historiques `order_metrics` et les fichiers Parquet existants sont co
 1. `retail-ops` lit les produits PostgreSQL et demande une commande.
 2. Python/PostgreSQL décide de la réservation. Commande, réservation, mouvements et événements outbox sont validés dans la même transaction.
 3. `retail-outbox` lit les événements non publiés et les écrit dans Kafka. Il ne les marque publiés qu'après confirmation Kafka.
-4. `retail-stream` lit `retail.orders.raw`, contrôle le contrat et les références PostgreSQL, puis écrit dans `retail.orders.valid` ou `retail.orders.invalid`.
-5. `retail-business` lit les commandes valides et les événements de stock, valide les stocks, déduplique durablement et calcule les indicateurs.
+4. `retail-stream` lit `retail.orders.raw` et `retail.inventory.events`. Il applique les règles propres à chaque catégorie, puis écrit dans son topic valide ou invalide.
+5. `retail-business` lit les deux topics valides, déduplique durablement dans PostgreSQL et calcule les indicateurs, sans répéter la validation.
 6. Streamlit lit les résultats PostgreSQL et signale les différences entre stock opérationnel et projection analytique.
 
 | Topic | Contenu / clé |
@@ -81,8 +83,9 @@ Les tables historiques `order_metrics` et les fichiers Parquet existants sont co
 | `retail.orders.valid` | Commandes conformes |
 | `retail.orders.invalid` | Rejets techniques avec original et motifs |
 | `retail.inventory.events` | Mouvements et réapprovisionnements, clé `warehouse_id:sku` |
-| `retail.inventory.invalid` | Rejets détectés par l'analyse métier, normalement des événements de stock |
-| `retail.orders.unique` | Sortie de déduplication du parcours historique, conservée |
+| `retail.inventory.valid` | Mouvements et réapprovisionnements conformes |
+| `retail.inventory.invalid` | Rejets techniques des événements de stock |
+
 
 Kafka conserve trois partitions par topic. La clé maintient les événements d'une même entité dans la même partition. Il n'y a pas d'ordre global entre partitions ni entre topics ; les projections utilisent donc les versions métier, jamais la seule heure de réception.
 
@@ -94,16 +97,16 @@ La validation contrôle les références existantes, même si un produit a ensui
 
 ## Analyse, reprise et garanties
 
-Le nouveau parcours lit directement `orders.valid`, sans passer par la déduplication à watermark de `orders.unique`. Une déduplication bornée pourrait éliminer une expédition ou une réception trop ancienne : ce serait inadapté à la reconstruction du stock.
+Le parcours actif lit `orders.valid` et `inventory.valid`, sans déduplication à watermark. Une déduplication bornée pourrait éliminer une expédition ou une réception trop ancienne : ce serait inadapté à la reconstruction du stock.
 
-Dans chaque micro-lot, Spark applique les contrôles puis transmet les événements acceptés à `foreachBatch`. Une transaction PostgreSQL :
+Dans chaque micro-lot analytique, Spark traite les événements déjà validés avec `foreachBatch`. Une transaction PostgreSQL :
 
 1. inscrit chaque nouvel `event_id` dans `analytics_events` ;
 2. applique les projections uniquement si leur version progresse ;
 3. reçoit les agrégats calculés par Spark, groupés par fenêtres fixes d'une minute sur `event_time` ;
 4. valide ensemble le journal de déduplication, les projections et les incréments des indicateurs.
 
-Les fenêtres sont calculées sur le DataFrame statique du micro-lot. PostgreSQL accumule leurs contributions. Il n'y a ni watermark ni état temporel Spark pour ce parcours : un événement ancien peut compléter une minute ancienne. Le parcours historique conserve ses exercices de watermark, sa déduplication et son intermédiaire Parquet.
+Les fenêtres sont calculées sur le DataFrame statique du micro-lot. PostgreSQL accumule leurs contributions. Il n'y a ni watermark ni état temporel Spark pour ce parcours : un événement ancien peut compléter une minute ancienne. Le parcours historique est retiré des commandes actives : aucun nouveau Parquet n’est produit.
 
 Si une panne intervient après la transaction analytique mais avant la confirmation du checkpoint Spark, le lot est relu et ses événements sont déjà enregistrés : aucun compteur n'est incrémenté une seconde fois. Un identifiant réutilisé avec un contenu différent arrête le traitement au lieu de masquer la contradiction.
 
@@ -141,7 +144,16 @@ docker compose exec postgres psql -U retail -d retail -c "SELECT * FROM business
 docker compose exec postgres psql -U retail -d retail -c "SELECT * FROM inventory_projection ORDER BY sku;"
 ```
 
-Le parcours historique reste utilisable avec `retail-produce`, `retail-stream`, `retail-deduplicate`, `retail-aggregate`. Ses agrégats prennent seulement les événements de versions 1 et 2. Les anciens checkpoints analytiques et données sont préservés. Le validateur utilise désormais un checkpoint par défaut distinct, `orders-validation-v3` ; la première exécution peut relire les messages encore conservés dans Kafka.
+## Transition depuis le parcours historique
+
+Arrêter les anciens traitements, exécuter `uv sync --locked` puis `docker compose run --rm kafka-init`, et relancer les traitements du README.
+
+Les abonnements Kafka changent : les checkpoints par défaut deviennent `.state/checkpoints/events-validation-v1` et `.state/checkpoints/business-v2`. Si les chemins sont personnalisés, choisir également de nouveaux dossiers. Conserver PostgreSQL, notamment `analytics_events`, les projections et les indicateurs : ce journal empêche de recompter les événements lors du rejeu.
+
+La validation rejette désormais les commandes V1/V2 dans `orders.invalid`. L’analyse ignore celles déjà présentes dans `orders.valid`. Seuls les messages encore conservés dans Kafka peuvent être relus ; ce rejeu ne reconstitue pas un historique déjà expiré.
+
+Les anciens topics, tables, checkpoints et fichiers Parquet ne sont pas supprimés. Le code historique est conservé dans Git (commit `efad6cd`) et dans `legacy/`, une archive de lecture exclue du paquet et des tests actifs. Les commandes `retail-produce`, `retail-deduplicate`, `retail-aggregate` et `retail-clean-parquet` sont retirées.
+
 
 ## Limites
 
@@ -149,6 +161,6 @@ Le système est local, avec un broker Kafka et un relais outbox sérialisé. Ce 
 
 Les événements sont traités en lots limités à 1 000 offsets Kafka par déclenchement. Le catalogue est relu par lot ; les identifiants acceptés sont conservés côté driver pendant le traitement. Ce choix convient au MVP, pas à un catalogue ou un débit arbitrairement grand.
 
-L'outbox publiée et le journal analytique n'ont pas de purge automatique. Leur suppression sans stratégie de reprise casserait les garanties de rejeu. La purge Parquet existante concerne seulement le parcours historique. Conserver la base, les volumes Kafka et les checkpoints ; une restauration partielle n'est pas une reprise cohérente.
+L'outbox publiée et le journal analytique n'ont pas de purge automatique. Leur suppression sans stratégie de reprise casserait les garanties de rejeu. Les anciens Parquet sont conservés sans traitement actif de purge. Conserver la base, les volumes Kafka et les checkpoints ; une restauration partielle n'est pas une reprise cohérente.
 
 Aucun paiement, transporteur, retour, transfert entre entrepôts, expédition partielle ou commande en attente n'est simulé. Les modifications directes de stock par SQL contournent les mouvements et l'outbox : utiliser les opérations métier. Les erreurs PostgreSQL transitoires ne bénéficient pas encore d'une politique générale de reconnexion/retry ; un processus peut devoir être relancé. Les tests couvrent des pannes injectées et de la concurrence locale, pas une campagne de charge ni la perte physique du disque.

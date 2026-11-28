@@ -83,13 +83,16 @@ def main():
         elif args.command == "stock":
             with connect() as conn:
                 rows = conn.execute(
-                    "SELECT *,physical-reserved AS available FROM inventory ORDER BY sku"
+                    "SELECT *,physical-reserved AS unreserved, "
+                    "GREATEST(physical-reserved-safety_stock,0) AS reservable "
+                    "FROM inventory ORDER BY sku"
                 ).fetchall()
             print(json.dumps(rows, default=str, indent=2))
         elif args.command == "product":
             with open(args.file) as handle:
                 save_product(Product(**json.load(handle)))
         elif args.command == "status":
+            # Révision de la fiche, même si le statut soumis est identique au précédent.
             with connect() as conn:
                 cursor = conn.execute(
                     "UPDATE products SET status=%s,version=version+1,updated_at=now() WHERE sku=%s",

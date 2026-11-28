@@ -19,6 +19,12 @@ ORDER_STATES = {
 
 
 def emit(conn, topic, key, kind, payload, version=1, entity_version=1):
+    """Enregistrer un événement dans l'outbox, sans publication Kafka immédiate.
+
+    version désigne le contrat JSON (commandes v3, inventaire v1), fixé par le code.
+    entity_version désigne une révision métier, indépendante du contrat.
+    Le JSON complet conserve ces valeurs dans outbox, Kafka puis analytics_events.
+    """
     event_id = uuid4()
     event = dict(
         event_id=str(event_id),
@@ -37,6 +43,12 @@ def emit(conn, topic, key, kind, payload, version=1, entity_version=1):
 
 
 def movement(conn, sku, reason, operation_id, physical_delta=0, reserved_delta=0, initial=False):
+    """Incrémenter inventory.version par entrepôt/SKU, sauf à l'initialisation (version 1).
+
+    La révision est copiée dans stock_movements.stock_version et dans l'événement,
+    sous payload.stock_version et entity_version. La projection utilise cette révision
+    pour éviter les régressions. available = physique - réservé, sans retirer le tampon.
+    """
     row = conn.execute(
         """UPDATE inventory SET physical=physical+%s, reserved=reserved+%s,
         version=version+%s WHERE warehouse_id=%s AND sku=%s RETURNING *""",
@@ -90,6 +102,11 @@ def initialize_stock(conn, sku, quantity):
 
 
 def order_event(conn, order, kind):
+    """Émettre le contrat commande v3 avec entity_version = orders.version.
+
+    Chaque ligne reprend le prix et product_version figés dans order_items à l'achat.
+    La version de produit ne change donc pas lors d'une expédition ultérieure.
+    """
     items = conn.execute(
         "SELECT sku,quantity,unit_price_cents,product_version FROM order_items "
         "WHERE order_id=%s ORDER BY sku",
@@ -118,6 +135,13 @@ def order_event(conn, order, kind):
 def place_order(
     request_id, customer_id, items, dsn=DATABASE_URL, ttl_seconds=120, action=None, action_delay=30
 ):
+    """Réserver toute la commande ou la refuser dans une transaction.
+
+    orders.version vaut 1 à la création, puis 2 à la réservation ou au refus.
+    Le prix et products.version sont copiés dans order_items. Une demande rejouée
+    retourne son résultat existant sans incrément. safety_stock est un tampon
+    non réservable, nul par défaut ; les verrous empêchent la surréservation concurrente.
+    """
     if not request_id or not customer_id.strip() or ttl_seconds <= 0 or action_delay < 0:
         raise ValueError("Identifiant, délai ou client invalide")
     if action not in (None, "ship", "cancel"):
@@ -204,6 +228,11 @@ def place_order(
 
 
 def finish_order(order_id, action, dsn=DATABASE_URL):
+    """Incrémenter orders.version lors de l'expédition, annulation ou expiration.
+
+    Une commande déjà terminée ne produit ni mouvement ni nouvelle révision.
+    order_projection conserve cette révision sous le nom entity_version.
+    """
     mapping = {
         "ship": ("shipped", "consumed", "order_shipped"),
         "cancel": ("cancelled", "released", "order_cancelled"),
@@ -255,6 +284,7 @@ def finish_order(order_id, action, dsn=DATABASE_URL):
 
 
 def request_replenishment(request_id, sku, quantity, dsn=DATABASE_URL, delay_seconds=30):
+    """Créer une demande avec entity_version=1 ; replenishments n'a pas de compteur version."""
     if (
         not request_id
         or type(quantity) is not int
@@ -312,6 +342,10 @@ def request_replenishment(request_id, sku, quantity, dsn=DATABASE_URL, delay_sec
 
 
 def receive_replenishment(replenishment_id, dsn=DATABASE_URL):
+    """Émettre la réception en entity_version=2 et un mouvement doté de sa propre stock_version.
+
+    La projection du réapprovisionnement complète les dates, sans comparaison de versions.
+    """
     with connect(dsn) as conn:
         row = conn.execute(
             "SELECT * FROM replenishments WHERE replenishment_id=%s FOR UPDATE", (replenishment_id,)
@@ -343,6 +377,11 @@ def receive_replenishment(replenishment_id, dsn=DATABASE_URL):
 
 
 def tick(dsn=DATABASE_URL, auto_replenish=False):
+    """Appliquer les actions échues ; seuil et cible portent sur le stock non réservé.
+
+    safety_stock ne modifie pas ce seuil. La politique de tampon n'est pas calculée
+    automatiquement ; auto:sku:version identifie une demande issue d'un état de stock.
+    """
     with connect(dsn) as conn:
         due = conn.execute("""SELECT o.order_id,o.planned_action,r.expires_at<=now() AS expired
             FROM orders o JOIN reservations r USING(order_id) WHERE o.status='reserved'

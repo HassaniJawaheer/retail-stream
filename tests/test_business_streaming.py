@@ -33,10 +33,10 @@ def snapshot(dsn):
 
 def test_business_pipeline_replay_disorder_and_failure(operations_database, tmp_path, monkeypatch):
     prefix = f"retail.test.{uuid4().hex}"
-    raw, valid, invalid, inv, inv_bad = [
-        f"{prefix}.{s}" for s in ["raw", "valid", "invalid", "inventory", "bad"]
+    raw, valid, invalid, inv, inv_valid, inv_bad = [
+        f"{prefix}.{s}" for s in ["raw", "valid", "invalid", "inventory", "inventory-valid", "bad"]
     ]
-    topics = [raw, valid, invalid, inv, inv_bad]
+    topics = [raw, valid, invalid, inv, inv_valid, inv_bad]
     admin = AdminClient({"bootstrap.servers": BOOTSTRAP_SERVERS})
     for future in admin.create_topics([NewTopic(t, 3, 1) for t in topics]).values():
         future.result(20)
@@ -59,6 +59,9 @@ def test_business_pipeline_replay_disorder_and_failure(operations_database, tmp_
             str(tmp_path / "validation"),
             True,
             operations_database,
+            inventory_topic=inv,
+            inventory_valid_topic=inv_valid,
+            inventory_invalid_topic=inv_bad,
         )
         queries.append(query)
         assert query.awaitTermination(90)
@@ -68,8 +71,7 @@ def test_business_pipeline_replay_disorder_and_failure(operations_database, tmp_
             operations_database,
             str(tmp_path / "business"),
             valid,
-            inv,
-            inv_bad,
+            inv_valid,
             True,
         )
         queries.append(query)
@@ -123,8 +125,7 @@ def test_business_pipeline_replay_disorder_and_failure(operations_database, tmp_
                 os.environ,
                 DATABASE_URL=operations_database,
                 KAFKA_VALID_TOPIC=valid,
-                KAFKA_INVENTORY_TOPIC=inv,
-                KAFKA_INVENTORY_INVALID_TOPIC=inv_bad,
+                KAFKA_INVENTORY_VALID_TOPIC=inv_valid,
                 SPARK_BUSINESS_CHECKPOINT=str(tmp_path / "business"),
             ),
             capture_output=True,
@@ -145,6 +146,16 @@ def test_business_pipeline_replay_disorder_and_failure(operations_database, tmp_
         producer.produce(inv, key=key, value=json.dumps(old))
         bad = dict(old, event_id=str(uuid4()), payload=dict(old["payload"], physical=-1))
         producer.produce(inv, key=key, value=json.dumps(bad))
+        producer.produce(raw, key="broken-order", value="not-json")
+        producer.produce(inv, key="broken-stock", value="not-json")
+        with connect(operations_database) as conn:
+            legacy = conn.execute(
+                "SELECT event FROM outbox WHERE event->>'event_type'='order_created' LIMIT 1"
+            ).fetchone()["event"]
+        for version in (1, 2):
+            legacy["version"] = version
+            legacy["event_id"] = str(uuid4())
+            producer.produce(raw, key=legacy["payload"]["order_id"], value=json.dumps(legacy))
         assert producer.flush(20) == 0
         spark = create_spark()
         run()
@@ -160,7 +171,31 @@ def test_business_pipeline_replay_disorder_and_failure(operations_database, tmp_
             .load()
             .count()
         )
-        assert rejections == 1
+        assert rejections == 2
+        rejected_orders = (
+            spark.read.format("kafka")
+            .option("kafka.bootstrap.servers", BOOTSTRAP_SERVERS)
+            .option("subscribe", invalid)
+            .load()
+            .collect()
+        )
+        assert len(rejected_orders) == 3
+        for row in rejected_orders:
+            assert json.loads(row.value)["source"]["topic"] == raw
+        rejected_stock = (
+            spark.read.format("kafka")
+            .option("kafka.bootstrap.servers", BOOTSTRAP_SERVERS)
+            .option("subscribe", inv_bad)
+            .load()
+            .collect()
+        )
+        for row in rejected_stock:
+            assert json.loads(row.value)["source"]["topic"] == inv
+        before_replay = snapshot(operations_database)
+        # Simuler une nouvelle génération de checkpoints en conservant le journal PostgreSQL.
+        tmp_path = tmp_path / "new-checkpoints"
+        run()
+        assert snapshot(operations_database) == before_replay
     finally:
         for query in queries:
             try:
