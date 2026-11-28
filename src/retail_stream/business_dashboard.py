@@ -21,7 +21,9 @@ def load_business(dsn=DATABASE_URL):
             FROM products p JOIN inventory i USING(sku)
             LEFT JOIN inventory_projection s ON s.sku=i.sku AND s.warehouse_id=i.warehouse_id
             ORDER BY p.sku""").fetchall()
-        metrics = conn.execute("SELECT * FROM business_metrics ORDER BY window_start").fetchall()
+        metrics = conn.execute(
+            "SELECT * FROM order_window_metrics ORDER BY window_start"
+        ).fetchall()
         replenishments = conn.execute("""SELECT *,
             EXTRACT(EPOCH FROM received_at-requested_at) AS delay_seconds
             FROM replenishment_projection ORDER BY requested_at DESC NULLS LAST""").fetchall()
@@ -44,6 +46,11 @@ def render_business():
         st.error("PostgreSQL est indisponible.")
         return
     st.caption("Activité métier · Corbeil-Essonnes · Horaires UTC · Actualisation : 10 s")
+    st.caption(
+        "Indicateurs de commandes : fenêtres Spark d’une minute, retard borné par watermark. "
+        "Les événements trop anciens peuvent manquer ; "
+        "les stocks restent traités sans limite de retard."
+    )
     totals = {}
     for row in metrics:
         totals[row["event_type"]] = totals.get(row["event_type"], 0) + row["event_count"]

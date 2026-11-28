@@ -63,7 +63,9 @@ Le réapprovisionnement est manuel par défaut. Le worker peut l'automatiser ave
 | `analytics_events` | Identifiants et contenus déjà appliqués à l'analyse |
 | `inventory_projection`, `order_projection` | Derniers états observés via Kafka et Spark |
 | `replenishment_projection` | Dates de demande/réception observées et délai calculable |
-| `business_metrics`, `movement_metrics` | Agrégats par minute UTC |
+| `movement_metrics` | Contributions des mouvements par minute UTC |
+| `business_metrics` | Anciennes contributions de commandes conservées, plus alimentées |
+| `order_window_metrics`, `order_analytics_run` | Totaux des fenêtres Spark et identité/dernier lot du calcul |
 | `retail_migrations` | Migrations SQL appliquées et empreintes de leur contenu |
 
 Les tables historiques `order_metrics` et les fichiers Parquet existants sont conservés. Les migrations ajoutent les nouvelles tables ; elles ne réécrivent pas les anciennes commandes.
@@ -74,8 +76,9 @@ Les tables historiques `order_metrics` et les fichiers Parquet existants sont co
 2. Python/PostgreSQL décide de la réservation. Commande, réservation, mouvements et événements outbox sont validés dans la même transaction.
 3. `retail-outbox` lit les événements non publiés et les écrit dans Kafka. Il ne les marque publiés qu'après confirmation Kafka.
 4. `retail-stream` lit `retail.orders.raw` et `retail.inventory.events`. Il applique les règles propres à chaque catégorie, puis écrit dans son topic valide ou invalide.
-5. `retail-business` lit les deux topics valides, déduplique durablement dans PostgreSQL et calcule les indicateurs, sans répéter la validation.
-6. Streamlit lit les résultats PostgreSQL et signale les différences entre stock opérationnel et projection analytique.
+5. `retail-business` lit les deux topics valides, déduplique durablement dans PostgreSQL et actualise les projections et les métriques de stock.
+6. `retail-aggregate` lit les commandes valides : déduplication Spark → Parquet → fenêtres Spark → PostgreSQL.
+7. Streamlit lit les résultats PostgreSQL et signale les différences entre stock opérationnel et projection analytique.
 
 | Topic | Contenu / clé |
 |---|---|
@@ -97,16 +100,36 @@ La validation contrôle les références existantes, même si un produit a ensui
 
 ## Analyse, reprise et garanties
 
-Le parcours actif lit `orders.valid` et `inventory.valid`, sans déduplication à watermark. Une déduplication bornée pourrait éliminer une expédition ou une réception trop ancienne : ce serait inadapté à la reconstruction du stock.
+Le traitement métier lit `orders.valid` et `inventory.valid`, sans watermark. Une déduplication bornée pourrait éliminer une expédition ou une réception trop ancienne : elle ne doit pas intervenir avant les projections de stock.
 
-Dans chaque micro-lot analytique, Spark traite les événements déjà validés avec `foreachBatch`. Une transaction PostgreSQL :
+Dans chaque micro-lot métier, une transaction PostgreSQL inscrit les nouveaux `event_id` dans `analytics_events`, fait progresser les projections et accumule les contributions des mouvements de stock. Les agrégats de commandes ne sont plus écrits par ce traitement.
 
-1. inscrit chaque nouvel `event_id` dans `analytics_events` ;
-2. applique les projections uniquement si leur version progresse ;
-3. reçoit les agrégats calculés par Spark, groupés par fenêtres fixes d'une minute sur `event_time` ;
-4. valide ensemble le journal de déduplication, les projections et les incréments des indicateurs.
+### Fenêtres de commandes
 
-Les fenêtres sont calculées sur le DataFrame statique du micro-lot. PostgreSQL accumule leurs contributions. Il n'y a ni watermark ni état temporel Spark pour ce parcours : un événement ancien peut compléter une minute ancienne. Le parcours historique est retiré des commandes actives : aucun nouveau Parquet n’est produit.
+Un second traitement, `retail-aggregate`, lit uniquement les commandes V3 de `orders.valid` :
+
+1. Spark mémorise les `event_id` avec `dropDuplicatesWithinWatermark` et une tolérance de deux minutes sur `event_time`.
+2. Les événements retenus sont écrits en Parquet avec un checkpoint et le journal transactionnel du sink fichiers.
+3. Une seconde requête lit ces Parquet et cumule les fenêtres fixes UTC d’une minute, par type d’événement et motif, avec son propre watermark de deux minutes.
+4. En mode `update`, PostgreSQL reçoit les totaux courants des fenêtres et les remplace par UPSERT. Le dernier `batch_id` est confirmé dans la même transaction : un rejeu après commit est ignoré.
+
+Parquet sépare les deux opérations avec état : elles ne peuvent pas être simplement enchaînées dans une même requête en mode `update`. Les deux requêtes ont des checkpoints distincts. Le watermark avance avec les heures des événements observés, pas avec l’horloge murale ; sans nouveaux événements il peut rester immobile. Les résultats restent visibles dans PostgreSQL lorsque Spark retire leur état.
+
+Les doublons sont reconnus dans l’horizon mémorisé. Les événements trop anciens peuvent être exclus des indicateurs, même s’ils sont uniques ; les projections métier continuent à les traiter. L’agrégation a son propre watermark : le découpage et l’ordre de lecture des lots Parquet comptent également. Ce n’est pas une garantie de prise en compte de tout l’historique.
+
+Le dashboard lit maintenant `order_window_metrics`. Les résultats précédents restent dans `business_metrics` sans être mélangés. Au premier lancement, le nouveau calcul relit les données encore disponibles dans Kafka ; il ne restitue pas automatiquement les données expirées. Les totaux peuvent donc différer de l’ancienne table.
+
+Une identité de calcul `run_id` lie le dossier local à `order_analytics_run`. Le lancement refuse un dossier/configuration incompatible avec la destination et un checkpoint manquant détecté. Ne pas effacer les checkpoints pour tenter une reprise ; un recalcul complet exige une destination distincte. Ces contrôles ne détectent pas toutes les restaurations partielles ou corruptions.
+
+### Purge automatique Parquet
+
+Toutes les cinq minutes, le processus suspend ses deux requêtes, examine le dernier lot confirmé de la lecture Parquet et supprime uniquement les fichiers consommés strictement avant son dernier offset source et vieux de plus de 24 heures. Il reprend ensuite depuis les mêmes checkpoints. Cette pause évite de lire des journaux en cours de modification.
+
+Les fichiers non consommés, ceux du dernier offset, les checkpoints et `_spark_metadata` sont conservés. Une purge peut donc ne rien supprimer, même après 24 heures sans activité. Un journal manquant, inconnu ou incohérent fait refuser la purge. Le mécanisme s’appuie sur le format des journaux Spark 4.0.1 et doit être revérifié avant une mise à niveau.
+
+Les paramètres sont accessibles avec `bash scripts/run.sh windows --retention-hours 24 --cleanup-interval-seconds 300`. `--available-now` traite le stock disponible et effectue une purge à la fin. Les verrous local et PostgreSQL empêchent deux instances CLI de partager le calcul. Aucun autre lecteur ne doit utiliser ce dossier Parquet.
+
+La purge porte seulement sur les nouveaux Parquet de `.state/order-analytics-v1/orders`, pas sur les archives historiques. Elle ne supprime pas les journaux, l’outbox ni le registre de déduplication PostgreSQL.
 
 Si une panne intervient après la transaction analytique mais avant la confirmation du checkpoint Spark, le lot est relu et ses événements sont déjà enregistrés : aucun compteur n'est incrémenté une seconde fois. Un identifiant réutilisé avec un contenu différent arrête le traitement au lieu de masquer la contradiction.
 
@@ -135,6 +158,7 @@ uv run --locked retail-ops worker --once
 uv run --locked retail-outbox --once
 uv run --locked retail-stream --available-now
 uv run --locked retail-business --available-now
+uv run --locked retail-aggregate --available-now
 ```
 
 Le worker ne réceptionne que les demandes échues et n'expire que les réservations arrivées à échéance. Relancer ces étapes après avoir effectué de nouvelles opérations.
@@ -152,7 +176,7 @@ Les abonnements Kafka changent : les checkpoints par défaut deviennent `.state/
 
 La validation rejette désormais les commandes V1/V2 dans `orders.invalid`. L’analyse ignore celles déjà présentes dans `orders.valid`. Seuls les messages encore conservés dans Kafka peuvent être relus ; ce rejeu ne reconstitue pas un historique déjà expiré.
 
-Les anciens topics, tables, checkpoints et fichiers Parquet ne sont pas supprimés. Le code historique est conservé dans Git (commit `efad6cd`) et dans `legacy/`, une archive de lecture exclue du paquet et des tests actifs. Les commandes `retail-produce`, `retail-deduplicate`, `retail-aggregate` et `retail-clean-parquet` sont retirées.
+Les anciens topics, tables, checkpoints et fichiers Parquet ne sont pas supprimés. Le code historique est conservé dans Git (commit `efad6cd`) et dans `legacy/`, une archive de lecture exclue du paquet et des tests actifs. Les commandes `retail-produce`, `retail-deduplicate` et `retail-clean-parquet` restent retirées. `retail-aggregate` désigne désormais le calcul V3 décrit ci-dessus, dans un nouveau dossier ; il ne reprend pas les checkpoints historiques.
 
 
 ## Limites

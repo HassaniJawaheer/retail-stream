@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
+retail-aggregate = "retail_stream.aggregation:main"
 retail-ops = "retail_stream.operations:main"
 retail-outbox = "retail_stream.outbox:main"
 retail-business = "retail_stream.business_streaming:main"

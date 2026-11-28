@@ -19,11 +19,11 @@ from retail_stream.streaming import create_spark, read_orders
 
 
 def write_business_batch(batch, batch_id, dsn=DATABASE_URL):
-    """Appliquer chaque event_id une fois, avec projections et métriques dans la même transaction.
+    """Appliquer chaque event_id une fois avec projections et métriques de stock atomiques.
 
     order_projection.entity_version et inventory_projection.stock_version n'avancent
     que vers une révision supérieure. Ce contrôle n'assure pas la réception de toutes
-    les versions intermédiaires. Un ancien événement inédit contribue aux métriques
+    les versions intermédiaires. Un ancien mouvement inédit contribue aux métriques de stock
     selon event_time sans faire régresser l'état courant. Un même event_id contradictoire
     est refusé ; les conflits de version entre identifiants différents ne sont pas détectés.
     batch_id est un numéro de lot Spark, pas la clé de déduplication persistante.
@@ -97,25 +97,6 @@ def write_business_batch(batch, batch_id, dsn=DATABASE_URL):
         if not inserted:
             return
         fresh = batch.filter(F.col("event_id").isin(*inserted)).dropDuplicates(["event_id"])
-        orders = fresh.filter(F.col("event_type").isin(*ORDER_STATES))
-        metrics = orders.groupBy(
-            F.window("event_time", "1 minute").alias("minute"),
-            "event_type",
-            F.coalesce("payload.reason", F.lit("")).alias("reason"),
-        ).agg(
-            F.count("*").alias("n"),
-            F.sum(F.col("payload.total_amount_cents").cast("decimal(38,0)")).alias("amount"),
-        )
-        for row in metrics.select(
-            F.col("minute.start").cast("long").alias("epoch"), "event_type", "reason", "n", "amount"
-        ).toLocalIterator():
-            conn.execute(
-                """INSERT INTO business_metrics VALUES (to_timestamp(%s),%s,%s,%s,%s)
-                ON CONFLICT (window_start,event_type,reason) DO UPDATE SET
-                event_count=business_metrics.event_count+EXCLUDED.event_count,
-                amount_cents=business_metrics.amount_cents+EXCLUDED.amount_cents""",
-                (row.epoch, row.event_type, row.reason, row.n, row.amount),
-            )
         movements = (
             fresh.filter(F.col("event_type") == "inventory_changed")
             .groupBy(

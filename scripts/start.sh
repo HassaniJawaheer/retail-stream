@@ -28,7 +28,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 bash scripts/setup.sh
-for component in validation analytics outbox worker dashboard; do
+for component in validation analytics windows outbox worker dashboard; do
     setsid bash scripts/run.sh "$component" >>".state/logs/$component.log" 2>&1 9>&- &
     pids+=("$!")
     echo "$component lancé — .state/logs/$component.log"

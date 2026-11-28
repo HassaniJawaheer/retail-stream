@@ -90,8 +90,8 @@ def test_business_pipeline_replay_disorder_and_failure(operations_database, tmp_
             ).fetchone()
             assert (stock["physical"], stock["reserved"]) == (17, 0)
             assert (
-                conn.execute("SELECT sum(event_count) AS n FROM business_metrics").fetchone()["n"]
-                == 5
+                conn.execute("SELECT count(*) AS n FROM business_metrics").fetchone()["n"]
+                == 0
             )
             assert conn.execute("SELECT count(*) AS n FROM analytics_events").fetchone()["n"] == 23
             conn.execute("UPDATE outbox SET published_at=NULL")

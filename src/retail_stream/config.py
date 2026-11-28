@@ -22,3 +22,6 @@ BUSINESS_VALIDATION_CHECKPOINT = os.getenv(
 )
 
 INVENTORY_VALID_TOPIC = os.getenv("KAFKA_INVENTORY_VALID_TOPIC", "retail.inventory.valid")
+
+ORDER_ANALYTICS_PATH = os.getenv("SPARK_ORDER_ANALYTICS_PATH", ".state/order-analytics-v1")
+ORDER_WATERMARK = os.getenv("SPARK_ORDER_WATERMARK", "2 minutes")
