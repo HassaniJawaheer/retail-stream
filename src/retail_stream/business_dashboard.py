@@ -1,3 +1,6 @@
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 import psycopg
 import streamlit as st
@@ -13,6 +16,7 @@ def load_business(dsn=DATABASE_URL):
         stocks = conn.execute("""SELECT p.sku,p.name,p.status,s.physical,s.reserved,s.available,
             s.stock_version,s.event_time,
             i.version AS operational_version,
+            i.physical AS current_physical,i.reserved AS current_reserved,
             CASE WHEN s.stock_version IS NULL OR s.stock_version<>i.version
                 OR s.physical<>i.physical OR s.reserved<>i.reserved THEN true ELSE false END AS lag,
             i.reorder_point,i.safety_stock,
@@ -36,93 +40,230 @@ def load_business(dsn=DATABASE_URL):
     return stocks, metrics, replenishments, movements, pending
 
 
+ORDER_LABELS = {
+    "order_created": "Demandes",
+    "order_reserved": "Réservations réussies",
+    "order_rejected": "Refus",
+    "order_shipped": "Expéditions",
+    "order_cancelled": "Annulations",
+    "reservation_expired": "Expirations",
+}
+REASONS = {
+    "INSUFFICIENT_STOCK": "Stock insuffisant",
+    "PRODUCT_NOT_SELLABLE": "Produit indisponible à la vente",
+}
+STATUS = {"active": "Actif", "inactive": "Inactif", "discontinued": "Arrêté"}
+MOVEMENTS = {
+    "reservation": "Réservation",
+    "ship": "Expédition",
+    "cancel": "Annulation",
+    "expire": "Expiration",
+    "receipt": "Réapprovisionnement",
+    "initial": "Stock initial",
+}
+
+
+def refusal_summary(metrics):
+    frame = pd.DataFrame(metrics)
+    if frame.empty:
+        return pd.DataFrame(columns=["Motif", "Refus"])
+    rejected = frame.loc[frame["event_type"] == "order_rejected"].copy()
+    rejected["Motif"] = rejected["reason"].map(REASONS).fillna("Autre motif")
+    return (
+        rejected.groupby("Motif", as_index=False)["event_count"]
+        .sum()
+        .rename(columns={"event_count": "Refus"})
+        .sort_values("Refus", ascending=False)
+    )
+
+
+def filter_stock(frame, search, status, availability):
+    selected = frame.copy()
+    if search.strip():
+        selected = selected[
+            selected["sku"].str.contains(search.strip(), case=False, regex=False)
+            | selected["name"].str.contains(search.strip(), case=False, regex=False)
+        ]
+    if status != "Tous":
+        selected = selected[selected["status"].map(STATUS) == status]
+    if availability == "Disponibles":
+        selected = selected[
+            (selected["status"] == "active") & (selected["operational_reservable"] > 0)
+        ]
+    elif availability == "Indisponibles":
+        selected = selected[
+            (selected["status"] != "active") | (selected["operational_reservable"] == 0)
+        ]
+    return selected
+
+
 def render_business():
     try:
         stocks, metrics, replenishments, movements, pending = load_business()
     except psycopg.errors.UndefinedTable:
-        st.info("Initialiser le catalogue avec retail-ops init.")
+        st.info("Le catalogue n’est pas encore initialisé.")
         return
     except psycopg.Error:
-        st.error("PostgreSQL est indisponible.")
+        st.error("Les données sont momentanément indisponibles.")
         return
-    st.caption("Activité métier · Corbeil-Essonnes · Horaires UTC · Actualisation : 10 s")
+    now = datetime.now(ZoneInfo("Europe/Paris"))
     st.caption(
-        "Indicateurs de commandes : fenêtres Spark d’une minute, retard borné par watermark. "
-        "Les événements trop anciens peuvent manquer ; "
-        "les stocks restent traités sans limite de retard."
+        f"Corbeil-Essonnes · Dernière actualisation : {now:%d/%m/%Y %H:%M:%S} (heure de Paris)"
     )
     totals = {}
     for row in metrics:
         totals[row["event_type"]] = totals.get(row["event_type"], 0) + row["event_count"]
-    cards = st.columns(4)
-    for card, kind, label in zip(
-        cards,
-        ["order_created", "order_reserved", "order_rejected", "order_shipped"],
-        ["Demandes", "Réservations réussies", "Refus", "Expéditions"],
-        strict=True,
-    ):
-        card.metric(label, totals.get(kind, 0))
-    if pending:
-        st.info(f"{pending} événements en attente de publication Kafka.")
-    if stocks:
-        frame = pd.DataFrame(stocks)
-        if frame["lag"].any():
-            st.warning(
-                "La projection analytique diffère du stock opérationnel pour "
-                f"{int(frame['lag'].sum())} produits. Vérifier le relais et Spark."
+    overview, stock_tab, orders_tab, supply_tab, movement_tab = st.tabs(
+        ["Vue d’ensemble", "Stocks", "Commandes", "Réapprovisionnements", "Mouvements"]
+    )
+    frame = pd.DataFrame(stocks)
+    with overview:
+        cards = st.columns(5)
+        cards[0].metric("Produits actifs", sum(row["status"] == "active" for row in stocks))
+        for card, kind in zip(cards[1:], list(ORDER_LABELS)[:4], strict=True):
+            card.metric(ORDER_LABELS[kind], totals.get(kind, 0))
+        st.caption(
+            "Activité cumulée depuis le début du suivi. Les étapes d’une commande "
+            "ne s’additionnent pas. Les opérations reçues très tard peuvent manquer."
+        )
+        if pending or any(row["lag"] for row in stocks):
+            st.info(
+                "Certaines opérations récentes ne sont pas encore reflétées dans les indicateurs."
             )
-        st.subheader("Stocks observés par le pipeline")
-        st.dataframe(
-            frame.rename(
-                columns={
-                    "physical": "Physique observé",
-                    "reserved": "Réservé observé",
-                    "available": "Non réservé observé",
-                    "safety_stock": "Stock de sécurité actuel",
-                    "operational_unreserved": "Non réservé opérationnel",
-                    "operational_reservable": "Réservable opérationnel",
-                    "status": "Statut commercial",
-                }
-            ),
-            hide_index=True,
-            width="stretch",
-        )
-        st.caption(
-            "Les quantités observées proviennent de Kafka/Spark. Le réservable opérationnel "
-            "vient du stock PostgreSQL actuel : max(physique − réservé − stock de sécurité, 0). "
-            "Un produit inactif ou arrêté reste hors vente, même avec une quantité positive."
-        )
-        available = frame["available"].notna()
-        empty = int((available & (frame["available"] == 0)).sum())
-        low = int((available & (frame["available"] <= frame["reorder_point"])).sum())
-        blocked = int(
-            ((frame["status"] == "active") & (frame["operational_reservable"] == 0)).sum()
-        )
-        withdrawn = int((frame["status"] != "active").sum())
-        st.caption(
-            f"{empty} produits sans stock non réservé observé · {low} sous seuil observé · "
-            f"{blocked} produits actifs sans quantité réservable · {withdrawn} produits hors vente"
-        )
-    else:
-        st.info("Aucun produit initialisé.")
-    if metrics:
-        frame = pd.DataFrame(metrics)
-        st.subheader("Événements de commande par minute")
-        chart = frame.pivot_table(
-            index="window_start",
-            columns="event_type",
-            values="event_count",
-            aggfunc="sum",
-            fill_value=0,
-        )
-        st.bar_chart(chart)
+        if stocks:
+            blocked = sum(
+                row["status"] == "active" and row["operational_reservable"] == 0 for row in stocks
+            )
+            if blocked:
+                st.warning(f"{blocked} produits actifs sans quantité disponible à la vente.")
         st.subheader("Refus par motif")
-        st.dataframe(frame[frame["event_type"] == "order_rejected"], hide_index=True)
-    st.subheader("Réapprovisionnements observés")
-    if replenishments:
-        st.dataframe(pd.DataFrame(replenishments), hide_index=True)
-    else:
-        st.info("Aucun réapprovisionnement observé.")
-    if movements:
-        st.subheader("Mouvements par minute")
-        st.dataframe(pd.DataFrame(movements), hide_index=True)
+        refusals = refusal_summary(metrics)
+        decisions = totals.get("order_reserved", 0) + totals.get("order_rejected", 0)
+        if decisions:
+            st.caption(
+                f"Taux de refus parmi les décisions reçues : "
+                f"{100 * totals.get('order_rejected', 0) / decisions:.1f} %"
+            )
+        if refusals.empty:
+            st.info("Aucun refus enregistré.")
+        else:
+            st.bar_chart(refusals, x="Motif", y="Refus", horizontal=True)
+            with st.expander("Voir le tableau des refus"):
+                st.dataframe(refusals, hide_index=True, width="stretch")
+    with stock_tab:
+        if frame.empty:
+            st.info("Aucun produit initialisé.")
+        else:
+            search = st.text_input("Rechercher un produit ou une référence", key="stock_search")
+            left, right = st.columns(2)
+            status = left.selectbox("Statut", ["Tous", *STATUS.values()], key="stock_status")
+            availability = right.selectbox(
+                "Disponibilité",
+                ["Toutes", "Disponibles", "Indisponibles"],
+                key="stock_availability",
+            )
+            selected = filter_stock(frame, search, status, availability)
+            display = selected[
+                [
+                    "sku",
+                    "name",
+                    "status",
+                    "current_physical",
+                    "current_reserved",
+                    "safety_stock",
+                    "operational_reservable",
+                ]
+            ].copy()
+            display["status"] = display["status"].map(STATUS)
+            display = display.rename(
+                columns={
+                    "sku": "Référence",
+                    "name": "Produit",
+                    "status": "Statut",
+                    "current_physical": "En entrepôt",
+                    "current_reserved": "Réservé",
+                    "safety_stock": "Stock de sécurité",
+                    "operational_reservable": "Quantité réservable",
+                }
+            )
+            st.caption(
+                f"{len(display)} produits affichés · Quantités actuelles. "
+                "Les produits inactifs ou arrêtés ne sont pas en vente."
+            )
+            st.dataframe(display, hide_index=True, width="stretch")
+    with orders_tab:
+        st.subheader("Activité des commandes par minute")
+        if not metrics:
+            st.info("Aucune activité enregistrée.")
+        else:
+            chart = (
+                pd.DataFrame(metrics)
+                .pivot_table(
+                    index="window_start",
+                    columns="event_type",
+                    values="event_count",
+                    aggfunc="sum",
+                    fill_value=0,
+                )
+                .rename(columns=ORDER_LABELS)
+            )
+            chart.index = pd.to_datetime(chart.index, utc=True).tz_convert("Europe/Paris")
+            st.bar_chart(chart)
+    with supply_tab:
+        if not replenishments:
+            st.info("Aucun réapprovisionnement enregistré.")
+        else:
+            supply = pd.DataFrame(replenishments)
+            supply["Statut"] = (
+                supply["received_at"].notna().map({True: "Reçu", False: "En attente"})
+            )
+            st.bar_chart(supply.groupby("Statut").size().rename("Réapprovisionnements"))
+            for field in ("requested_at", "received_at"):
+                supply[field] = pd.to_datetime(supply[field], utc=True).dt.tz_convert(
+                    "Europe/Paris"
+                )
+            st.dataframe(
+                supply[["sku", "quantity", "Statut", "requested_at", "received_at"]].rename(
+                    columns={
+                        "sku": "Référence",
+                        "quantity": "Quantité",
+                        "requested_at": "Demandé le",
+                        "received_at": "Reçu le",
+                    }
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+    with movement_tab:
+        st.caption("Les 100 dernières lignes de mouvements par minute et produit.")
+        if not movements:
+            st.info("Aucun mouvement enregistré.")
+        else:
+            movement = pd.DataFrame(movements)
+            movement["reason"] = movement["reason"].map(MOVEMENTS).fillna("Autre mouvement")
+            movement["window_start"] = pd.to_datetime(
+                movement["window_start"], utc=True
+            ).dt.tz_convert("Europe/Paris")
+            st.bar_chart(
+                movement.pivot_table(
+                    index="window_start",
+                    columns="reason",
+                    values="movement_count",
+                    aggfunc="sum",
+                    fill_value=0,
+                )
+            )
+            st.dataframe(
+                movement.rename(
+                    columns={
+                        "window_start": "Minute",
+                        "sku": "Référence",
+                        "reason": "Motif",
+                        "movement_count": "Mouvements",
+                        "physical_delta": "Variation physique",
+                        "reserved_delta": "Variation réservée",
+                    }
+                ),
+                hide_index=True,
+                width="stretch",
+            )

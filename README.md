@@ -59,8 +59,6 @@ Pour lancer un composant seul : `bash scripts/run.sh validation` (ou `analytics`
 
 Le lancement global espace les démarrages de trois secondes, sans garantir que Spark soit déjà prêt. Kafka conserve les événements en attendant. Délai configurable : `START_DELAY_SECONDS=5 bash scripts/start.sh`.
 
-## Événements
+## Origine des données
 
-Les événements décrivent les commandes, réservations, refus, expéditions et mouvements de stock. Le catalogue initial contient 16 produits fictifs ; Best Buy sera intégré ultérieurement.
-
-Le [guide catalogue et stocks](docs/catalogue-et-stocks.md) décrit le contrat produit, les garanties de reprise, les essais manuels et la transition depuis le parcours historique.
+Le catalogue utilise 500 produits réels sélectionnés aléatoirement, avec une graine fixe, dans le dataset public [Best Buy](https://github.com/BestBuyAPIs/open-data-set) après filtrage et nettoyage. Le reste du catalogue nettoyé pourra servir à de futurs ajouts de produits. Les commandes et les stocks restent simulés.
