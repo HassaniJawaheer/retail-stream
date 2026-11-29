@@ -15,3 +15,5 @@ __pycache__/
 .state/
 *.egg-info/
 dist/
+
+/data/
